@@ -42,7 +42,7 @@ alpine_storage_preflight() (
 
 install_packages() {
   if command -v apk >/dev/null 2>&1; then
-    alpine_storage_preflight 131072
+    alpine_storage_preflight 131072 || exit $?
     apk add --no-cache "$@"
   elif command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -y

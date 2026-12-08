@@ -36,9 +36,10 @@ MIHOMO_SS_PATH="${MIHOMO_DIR}/ss.yaml"
 MIHOMO_HY2_PATH="${MIHOMO_DIR}/hysteria2.yaml"
 MIHOMO_TUIC_PATH="${MIHOMO_DIR}/tuic.yaml"
 MIHOMO_ALL_PATH="${MIHOMO_DIR}/all.yaml"
-MIHOMO_FULL_PATH="${MIHOMO_DIR}/full.yaml"
 CERT_DIR="${CONFIG_DIR}/certs"
 SB_PATH="/usr/local/bin/sb"
+MANAGED_INSTALLER="${CONFIG_DIR}/deploy.sh"
+RELAY_PATH="/root/install-singbox-relay.sh"
 NODE_NAME_FILE="/root/node_names.txt"
 BACKUP_DIR="${CONFIG_DIR}/backups"
 REALITY_DISCOVERY_CACHE="${CONFIG_DIR}/reality-discovery.tsv"
@@ -310,7 +311,7 @@ preflight(){
   arch="$(uname -m 2>/dev/null || true)"
   case "$arch" in x86_64|amd64|aarch64|arm64|armv7l|armv6l|i386|i686) :;; *) warn "较少见的 CPU 架构：$arch；请确认官方 sing-box 提供对应构建。";; esac
   if [ "${OS:-}" = alpine ]; then
-    alpine_storage_preflight 92160
+    alpine_storage_preflight 92160 || exit $?
   else
     free_kb="$(df -Pk / 2>/dev/null | awk 'NR==2{print $4}')"
     [ -z "$free_kb" ] || [ "$free_kb" -ge 92160 ] || die "根分区剩余空间不足 90 MiB；sing-box 二进制无法安全落盘。"
@@ -858,7 +859,9 @@ install_deps(){
       command -v tar >/dev/null 2>&1 || pkgs+=(tar)
       if [ "${#pkgs[@]}" -gt 0 ]; then
         info "Alpine 最小依赖：${pkgs[*]}"
-        alpine_storage_preflight
+        # A rejected preflight already printed its diagnostic; do not dump the
+        # entire subshell through the generic ERR trap.
+        alpine_storage_preflight || exit $?
         apk add --no-cache "${pkgs[@]}"
       else
         info "Alpine 必要依赖已满足；跳过 apk 安装。"
@@ -1051,19 +1054,19 @@ port_in_use(){
 validate_port(){ [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
 prompt_port(){
-  local label="$1" envv="${2:-}" p
+  local label="$1" envv="${2:-}" p input
   if [ -n "$envv" ]; then p="$envv"; else
     while true; do
       p="$(rand_port 10000 60000)" || die "无法生成空闲端口。"
-      read -r -p "${label} 端口 [默认 ${p}]: " input
+      read -r -p "${label} 端口 [默认 ${p}]: " input || die "已取消端口输入。"
       p="${input:-$p}"
-      validate_port "$p" || { warn "端口无效。"; continue; }
-      port_in_use "$p" && { warn "端口 ${p} 已被占用。"; continue; }
+      validate_port "$p" || { warn "端口无效。" >&2; continue; }
+      port_in_use "$((10#$p))" && { warn "端口 ${p} 已被占用。" >&2; continue; }
       break
     done
   fi
   validate_port "$p" || die "无效端口：$p"
-  printf '%s' "$p"
+  printf '%d' "$((10#$p))"
 }
 
 rand_uuid(){
@@ -1607,19 +1610,44 @@ select_reality_sni(){
 
 # ---------- 交互参数 ----------
 select_protocols(){
+  local existing="${1:-}" input="${SINGBOX_PROTOCOLS:-}" n available="" installed flag i
+  local -a names=("Shadowsocks (SS/SS2022)" Hysteria2 TUIC "VLESS Reality" "AnyTLS Reality")
+  local -a flags=(ENABLE_SS ENABLE_HY2 ENABLE_TUIC ENABLE_REALITY ENABLE_ANYTLS)
+  local -a selected=()
   echo
-  info "=== 选择部署协议 ==="
-  echo "1) Shadowsocks (SS/SS2022)"
-  echo "2) Hysteria2"
-  echo "3) TUIC"
-  echo "4) VLESS Reality"
-  echo "5) AnyTLS Reality"
-  local input="${SINGBOX_PROTOCOLS:-}"
-  [ -n "$input" ] || read -r -p "请输入编号，多个用空格分隔（如 1 4）: " input
+  if [ -n "$existing" ]; then
+    info "=== 追加协议 ==="
+    installed="$(jq -r '
+      [.inbounds[] | .tag, .type,
+        (if .tls.reality.enabled == true then (.type + "-reality") else empty end)]
+      | map(select(type == "string")) | join(" ")
+    ' "$existing")" || die "无法读取现有入站。"
+    local -a tags=(ss-in hy2-in tuic-in vless-reality-in anytls-reality-in)
+    local -a kinds=(shadowsocks hysteria2 tuic vless-reality anytls-reality)
+    for i in "${!flags[@]}"; do
+      flag="${flags[i]}"
+      if [ "${!flag:-false}" = true ] || [[ " $installed " == *" ${tags[i]} "* || " $installed " == *" ${kinds[i]} "* ]]; then continue; fi
+      available+=" $((i+1))"
+      echo "$((i+1))) ${names[i]}"
+    done
+    if [ -z "$available" ]; then info "当前没有可追加的协议。"; return 1; fi
+    [ -n "$input" ] || read -r -p '选择要追加的协议编号（可多选，回车取消）: ' input || return 1
+    [ -n "$input" ] || return 1
+  else
+    info "=== 选择部署协议 ==="
+    available=" 1 2 3 4 5"
+    for i in "${!names[@]}"; do echo "$((i+1))) ${names[i]}"; done
+    [ -n "$input" ] || read -r -p "请输入编号，多个用空格分隔（如 1 4）: " input
+  fi
   ENABLE_SS=false; ENABLE_HY2=false; ENABLE_TUIC=false; ENABLE_REALITY=false; ENABLE_ANYTLS=false
-  local n
-  for n in $input; do
-    case "$n" in 1) ENABLE_SS=true;; 2) ENABLE_HY2=true;; 3) ENABLE_TUIC=true;; 4) ENABLE_REALITY=true;; 5) ENABLE_ANYTLS=true;; *) warn "忽略无效编号：$n";; esac
+  read -r -a selected <<<"$input"
+  for n in "${selected[@]}"; do
+    if [[ "$available " != *" $n "* ]]; then
+      [ -z "$existing" ] || die "协议编号 $n 无效或已启用。"
+      warn "忽略无效编号：$n"
+      continue
+    fi
+    printf -v "${flags[n-1]}" true
   done
   $ENABLE_SS || $ENABLE_HY2 || $ENABLE_TUIC || $ENABLE_REALITY || $ENABLE_ANYTLS || die "未选择协议。"
 }
@@ -1644,7 +1672,7 @@ select_ss_ip_mode(){
 }
 
 prompt_node_name(){
-  local region="${SINGBOX_NODE_REGION:-}" alias="${SINGBOX_NODE_ALIAS:-}" host_default role answer
+  local region="${SINGBOX_NODE_REGION:-}" alias="${SINGBOX_NODE_ALIAS:-}" host_default
   host_default="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
   [ -n "$host_default" ] || host_default="node"
 
@@ -1663,17 +1691,30 @@ prompt_node_name(){
   NODE_ALIAS="$alias"
   NODE_NAME="${NODE_REGION}｜${NODE_ALIAS}"
 
-  VLESS_ROLE="${SINGBOX_VLESS_ROLE:-线路}"
-  if $ENABLE_REALITY && [ -z "${SINGBOX_VLESS_ROLE:-}" ]; then
-    role=""
-    read -r -p "VLESS Reality 角色 [默认 ${VLESS_ROLE}]: " role
-    VLESS_ROLE="${role:-$VLESS_ROLE}"
-  fi
+  prompt_protocol_roles
 
-  SS_ROLE="${SINGBOX_SS_ROLE:-落地}"
-  SS_DIALER_PROXY_ENABLED=false
-  SS_DIALER_PROXY="${SINGBOX_SS_DIALER_PROXY:-中转}"
+  printf '%s\n' "$NODE_NAME" >"$NODE_NAME_FILE"
+  if $ENABLE_REALITY; then
+    info "VLESS YAML 名称：${NODE_REGION}｜${VLESS_ROLE}｜${NODE_ALIAS}"
+  fi
   if $ENABLE_SS; then
+    info "SS YAML 名称：${NODE_REGION}｜${SS_ROLE}｜${NODE_ALIAS}"
+  fi
+  return 0
+}
+
+prompt_protocol_roles(){
+  local role answer dp
+  if $ENABLE_REALITY; then
+    VLESS_ROLE="${SINGBOX_VLESS_ROLE:-线路}"
+    if [ -z "${SINGBOX_VLESS_ROLE:-}" ]; then
+      read -r -p "VLESS Reality 角色 [默认 ${VLESS_ROLE}]: " role
+      VLESS_ROLE="${role:-$VLESS_ROLE}"
+    fi
+  fi
+  if $ENABLE_SS; then
+    SS_ROLE="${SINGBOX_SS_ROLE:-落地}"
+    SS_DIALER_PROXY="${SINGBOX_SS_DIALER_PROXY:-中转}"
     if [ -z "${SINGBOX_SS_ROLE:-}" ]; then
       role=""
       read -r -p "SS 角色 [默认 ${SS_ROLE}]: " role
@@ -1686,21 +1727,11 @@ prompt_node_name(){
       *) SS_DIALER_PROXY_ENABLED=true ;;
     esac
     if $SS_DIALER_PROXY_ENABLED && [ -z "${SINGBOX_SS_DIALER_PROXY:-}" ]; then
-      local dp=""
       read -r -p "dialer-proxy 名称 [默认 ${SS_DIALER_PROXY}]: " dp
       SS_DIALER_PROXY="${dp:-$SS_DIALER_PROXY}"
     fi
   fi
 
-  printf '%s\n' "$NODE_NAME" >"$NODE_NAME_FILE"
-  if $ENABLE_REALITY; then
-    info "VLESS YAML 名称：${NODE_REGION}｜${VLESS_ROLE}｜${NODE_ALIAS}"
-  fi
-  if $ENABLE_SS; then
-    info "SS YAML 名称：${NODE_REGION}｜${SS_ROLE}｜${NODE_ALIAS}"
-  fi
-  # 显式返回成功，避免仅启用 VLESS/HY2/TUIC/AnyTLS 时，
-  # 因最后一个未启用协议的条件表达式返回 1 而触发 set -e / ERR trap。
   return 0
 }
 
@@ -1752,6 +1783,10 @@ select_quic_tls(){
     warn "自签名模式仅为零依赖方案；如有自己的域名，推荐使用真实证书模式。"
   fi
 
+  select_hy2_options
+}
+
+select_hy2_options(){
   if $ENABLE_HY2; then
     local o="${SINGBOX_HY2_OBFS:-$HY2_OBFS}"
     case "$o" in none|""|0) HY2_OBFS="none";; gecko|salamander) HY2_OBFS="$o";; *) warn "无效 HY2 obfs=$o，使用 none"; HY2_OBFS="none";; esac
@@ -1840,14 +1875,14 @@ build_config(){
     --argjson tuic "${ENABLE_TUIC:-false}" --argjson reality "${ENABLE_REALITY:-false}" \
     --argjson anytls "${ENABLE_ANYTLS:-false}" \
     --arg ss_method "${SS_METHOD:-}" --arg ss_password "${PSK_SS:-}" --argjson ss_port "${PORT_SS:-0}" \
-    --arg ss_ip_mode "${SS_IP_MODE:-auto}" \
+    --arg ss_ip_mode "${SS_IP_MODE:-auto}" --arg cert_dir "$CERT_DIR" \
     --arg hy2_password "${PSK_HY2:-}" --arg hy2_bbr "${HY2_BBR_PROFILE:-standard}" \
     --arg hy2_obfs "${HY2_OBFS:-none}" --arg hy2_obfs_password "${HY2_OBFS_PASSWORD:-}" --argjson hy2_port "${PORT_HY2:-0}" \
     --arg tuic_uuid "${UUID_TUIC:-}" --arg tuic_password "${PSK_TUIC:-}" --argjson tuic_port "${PORT_TUIC:-0}" \
     --arg reality_target "${REALITY_TARGET_IP:-${REALITY_SNI:-}}" --arg reality_sni "${REALITY_SNI:-}" --arg reality_private "${REALITY_PRIVATE:-}" --arg reality_sid "${REALITY_SID:-}" \
     --arg reality_uuid "${UUID_REALITY:-}" --argjson reality_port "${PORT_REALITY:-0}" \
     --arg anytls_user "${ANYTLS_USER:-}" --arg anytls_password "${ANYTLS_PSK:-}" --argjson anytls_port "${PORT_ANYTLS:-0}" '
-      def quic_tls: {enabled:true,alpn:["h3"],certificate_path:"/etc/sing-box/certs/fullchain.pem",key_path:"/etc/sing-box/certs/privkey.pem"};
+      def quic_tls: {enabled:true,alpn:["h3"],certificate_path:($cert_dir+"/fullchain.pem"),key_path:($cert_dir+"/privkey.pem")};
       def reality_tls: {enabled:true,server_name:$reality_sni,reality:{enabled:true,handshake:{server:$reality_target,server_port:443},private_key:$reality_private,short_id:[$reality_sid]}};
       {
         log:{level:$loglevel,timestamp:true},
@@ -1934,7 +1969,8 @@ UNIT
 }
 
 save_state(){
-  cat >"$STATE_PATH" <<EOF_STATE
+  local output="${1:-$STATE_PATH}"
+  cat >"$output" <<EOF_STATE
 SCRIPT_VERSION=$(printf %q "$SCRIPT_VERSION")
 NODE_NAME=$(printf %q "${NODE_NAME:-}")
 NODE_REGION=$(printf %q "${NODE_REGION:-未分类}")
@@ -1993,7 +2029,7 @@ HY2_OBFS=$(printf %q "${HY2_OBFS:-none}")
 HY2_OBFS_PASSWORD=$(printf %q "${HY2_OBFS_PASSWORD:-}")
 HY2_BBR_PROFILE=$(printf %q "${HY2_BBR_PROFILE:-standard}")
 EOF_STATE
-  chmod 600 "$STATE_PATH"
+  chmod 600 "$output"
 }
 
 get_connection_host(){
@@ -2115,25 +2151,30 @@ EOF_YAML
 EOF_YAML
   fi
 
-  : >"$MIHOMO_ALL_PATH"
-  local f
-  for f in "$MIHOMO_VLESS_PATH" "$MIHOMO_SS_PATH" "$MIHOMO_HY2_PATH" "$MIHOMO_TUIC_PATH"; do
-    if [ -s "$f" ]; then
-      [ ! -s "$MIHOMO_ALL_PATH" ] || printf '\n' >>"$MIHOMO_ALL_PATH"
-      cat "$f" >>"$MIHOMO_ALL_PATH"
-    fi
-  done
-
-  if [ -s "$MIHOMO_ALL_PATH" ]; then
-    { echo 'proxies:'; cat "$MIHOMO_ALL_PATH"; } >"$MIHOMO_FULL_PATH"
-  else
-    echo 'proxies: []' >"$MIHOMO_FULL_PATH"
-  fi
-  chmod 600 "$MIHOMO_DIR"/*.yaml 2>/dev/null || true
+  assemble_mihomo_yaml "$MIHOMO_DIR"
 
   if $ENABLE_ANYTLS; then
     warn "Mihomo 当前不支持 AnyTLS + Reality，因此未为 AnyTLS 生成错误的 YAML 节点；请使用 VLESS Reality 或其他 Mihomo 支持的协议。"
   fi
+}
+
+assemble_mihomo_yaml(){
+  local dir="$1" all="$1/all.yaml" full="$1/full.yaml"
+  : >"$all"
+  local f
+  for f in "$dir/"{vless,ss,hysteria2,tuic}.yaml; do
+    if [ -s "$f" ]; then
+      [ ! -s "$all" ] || printf '\n' >>"$all"
+      cat "$f" >>"$all"
+    fi
+  done
+
+  if [ -s "$all" ]; then
+    { echo 'proxies:'; cat "$all"; } >"$full"
+  else
+    echo 'proxies: []' >"$full"
+  fi
+  chmod 600 "$dir"/*.yaml
 }
 
 # ---------- 线路机 VLESS Reality -> 本机 SS ----------
@@ -2146,7 +2187,7 @@ generate_relay_installer(){
     landing_host="$(get_public_ipv4 || get_public_ipv6 || true)"
   fi
   [ -n "$landing_host" ] || { warn "无法取得落地机地址，跳过线路机脚本生成。"; return 0; }
-  out="/root/install-singbox-relay.sh"
+  out="${1:-$RELAY_PATH}"
   cat >"$out" <<'RELAYEOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -2180,10 +2221,10 @@ case "$OS_ID" in
     [ -s /etc/ssl/certs/ca-certificates.crt ] || pkgs+=(ca-certificates)
     command -v timeout >/dev/null 2>&1 || pkgs+=(coreutils)
     if [ "${#pkgs[@]}" -gt 0 ]; then
-      alpine_storage_preflight
+      alpine_storage_preflight || exit $?
       apk add --no-cache "${pkgs[@]}"
     fi
-    alpine_storage_preflight 92160
+    alpine_storage_preflight 92160 || exit $?
     ;;
   debian|ubuntu)
     pkgs=()
@@ -2486,7 +2527,7 @@ RELAYEOF
   esc_host="$(printf '%s' "$landing_host" | sed 's/[&|]/\\&/g')"
   esc_method="$(printf '%s' "$SS_METHOD" | sed 's/[&|]/\\&/g')"
   esc_pass="$(printf '%s' "$PSK_SS" | sed 's/[&|]/\\&/g')"
-  esc_sni="$(printf '%s' "$REALITY_SNI" | sed 's/[&|]/\\&/g')"
+  esc_sni="$(printf '%s' "${REALITY_SNI:-$DEFAULT_REALITY_SNI}" | sed 's/[&|]/\\&/g')"
   sed -i \
     -e "s|__LANDING_HOST__|${esc_host}|g" \
     -e "s|__LANDING_PORT__|${PORT_SS}|g" \
@@ -2502,7 +2543,15 @@ RELAYEOF
 
 # ---------- sb 管理脚本 ----------
 install_sb_panel(){
-  cat >"$SB_PATH" <<'SBEOF'
+  local source_file="${BASH_SOURCE[0]}" installer panel
+  if [ ! "$source_file" -ef "$MANAGED_INSTALLER" ]; then
+    installer="$(mktemp "${MANAGED_INSTALLER}.XXXXXX")" || return 1
+    TMP_FILES+=("$installer")
+    install -m 700 "$source_file" "$installer" && mv -f "$installer" "$MANAGED_INSTALLER" || return 1
+  fi
+  panel="$(mktemp "${SB_PATH}.XXXXXX")" || return 1
+  TMP_FILES+=("$panel")
+  cat >"$panel" <<'SBEOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
@@ -3016,6 +3065,15 @@ uninstall_all(){
   echo "已卸载脚本配置。sing-box 二进制本身可能由官方安装器管理，可按其包管理方式卸载。"
 }
 
+panel_add_protocols(){
+  if [ ! -r "$CONFIG_DIR/deploy.sh" ]; then
+    echo '找不到本地安装器，请运行新版安装器的 --add-protocols。' >&2
+    return 1
+  fi
+  SINGBOX_DEPLOY_VERSION="${SCRIPT_VERSION:-latest}" bash "$CONFIG_DIR/deploy.sh" --add-protocols "$@"
+}
+
+if [ "${1:-}" = "add-protocols" ]; then panel_add_protocols "${@:2}"; exit $?; fi
 if [ "${1:-}" = "doctor" ]; then doctor; exit $?; fi
 if [ "${1:-}" = "update" ]; then safe_update; exit $?; fi
 if [ "${1:-}" = "reality-health" ]; then reality_health "${2:-}"; exit $?; fi
@@ -3065,6 +3123,7 @@ while true; do
   echo "28) Reality 端点观察 + 本机 VLESS+REALITY 自测"
   echo "29) 查看最近 Reality 健康记录"
   echo "30) 比较 Reality 候选（公共 + 被动同网发现）"
+  echo "31) 追加未启用的协议"
   echo "0) 退出"
   read -r -p "请选择: " c
   case "$c" in
@@ -3098,14 +3157,217 @@ while true; do
     28) reality_health --deep || true;;
     29) reality_health_status;;
     30) reality_discover || true;;
+    31) if panel_add_protocols; then source "$STATE_PATH"; fi;;
     0) exit 0;;
     *) echo "无效选项";;
   esac
 done
 SBEOF
-  inject_reality_policy "$SB_PATH"
-  chmod 755 "$SB_PATH"; ln -sf "$SB_PATH" /usr/bin/sb
+  inject_reality_policy "$panel" && bash -n "$panel" && chmod 755 "$panel" && mv -f "$panel" "$SB_PATH" || return 1
+  ln -sf "$SB_PATH" /usr/bin/sb
 }
+
+# ---------- 追加协议 ----------
+merge_new_inbounds(){
+  jq --slurpfile new "$2" '
+    $new[0] as $new
+    | (first(.inbounds[] | select((.type == "hysteria2" or .type == "tuic") and .tls.enabled == true) | .tls) // null) as $quic_tls
+    | (first(.inbounds[] | select((.type == "vless" or .type == "anytls") and .tls.reality.enabled == true) | .tls) // null) as $reality_tls
+    | (.inbounds | map(.listen_port)) as $ports
+    | ($new.inbounds | map(.listen_port)) as $new_ports
+    | if ($new_ports|length) != ($new_ports|unique|length)
+        or any($new_ports[]; . as $p | $ports | index($p) != null)
+      then error("新端口与其他入站冲突") else . end
+    | .inbounds += ($new.inbounds | map(
+        if $quic_tls != null and (.type == "hysteria2" or .type == "tuic") then .tls = $quic_tls
+        elif $reality_tls != null and .tls.reality.enabled == true then .tls = $reality_tls
+        else . end))
+    | if ($new.route.rules|length) > 0 then
+        if any(.dns.servers[]?; .tag == "ss-local-dns") then error("DNS 标签 ss-local-dns 已存在") else . end
+        | .dns.servers += [$new.dns.servers[] | select(.tag == "ss-local-dns")]
+        | .route.rules = ($new.route.rules + (.route.rules // []))
+      else . end
+  ' "$1"
+}
+
+append_service(){
+  if command -v systemctl >/dev/null 2>&1; then
+    case "$1" in active) systemctl is-active --quiet sing-box;; restart) systemctl restart sing-box;; esac
+  else
+    case "$1" in active) rc-service sing-box status >/dev/null 2>&1;; restart) rc-service sing-box restart;; esac
+  fi
+}
+
+stage_append_exports() (
+  local stage="$1" add_ss="$2" host="$3"
+  # shellcheck source=/dev/null
+  source "$stage/state.new"
+  : "${ENABLE_SS:=false}" "${ENABLE_HY2:=false}" "${ENABLE_TUIC:=false}" "${ENABLE_REALITY:=false}" "${ENABLE_ANYTLS:=false}"
+  local CONNECTION_HOST="$host" URI_PATH="$stage/uris.txt"
+  local MIHOMO_DIR="$stage/mihomo" MIHOMO_VLESS_PATH="$stage/mihomo/vless.yaml" MIHOMO_SS_PATH="$stage/mihomo/ss.yaml"
+  local MIHOMO_HY2_PATH="$stage/mihomo/hysteria2.yaml" MIHOMO_TUIC_PATH="$stage/mihomo/tuic.yaml"
+  generate_uris
+  generate_mihomo_yaml
+  if $add_ss; then generate_relay_installer "$stage/relay.sh"; fi
+)
+
+add_protocols_mode() (
+  check_root; acquire_lock
+  [ "$#" -eq 0 ] || SINGBOX_PROTOCOLS="$*"
+  local dependency
+  for dependency in sing-box jq openssl; do
+    command -v "$dependency" >/dev/null || die "追加协议需要已安装的 $dependency。"
+  done
+  [ -s "$CONFIG_PATH" ] && [ -s "$STATE_PATH" ] || die "找不到现有部署的配置或安装状态：$CONFIG_DIR"
+  local executing_version="$SCRIPT_VERSION" stage cert_created="" committed=false was_active=false restarted=false
+  local host flag port scheme stamp f
+  local -a flags=(ENABLE_SS ENABLE_HY2 ENABLE_TUIC ENABLE_REALITY ENABLE_ANYTLS)
+  local -a ports=(PORT_SS PORT_HY2 PORT_TUIC PORT_REALITY PORT_ANYTLS)
+  local -a schemes=(ss hy2 tuic vless anytls) added_schemes=()
+  local -a fields=(SCRIPT_VERSION) added=() destinations=() staged=() applied=()
+  local i add_ss new_reality=false
+
+  stage="$(mktemp -d "${CONFIG_DIR}/.append.XXXXXX")"
+  TMP_FILES+=("$stage")
+  trap '
+    if ! $committed; then
+      for i in "${applied[@]}"; do
+        f="${destinations[i]}"
+        if [ -e "$stage/old.$i" ]; then
+          mv -f "$stage/old.$i" "$f" || err "恢复 $f 失败。"
+        else
+          rm -f "$f" || err "移除 $f 失败。"
+        fi
+      done
+      if $restarted; then append_service restart || err "旧配置已恢复，但服务重启失败。"; fi
+      [ -z "$cert_created" ] || rm -rf -- "$cert_created"
+    fi
+    cleanup
+  ' EXIT
+  cp -p "$CONFIG_PATH" "$stage/config.old"
+  cp -p "$STATE_PATH" "$stage/state.old"
+  # shellcheck source=/dev/null
+  source "$stage/state.old"
+  SCRIPT_VERSION="$executing_version"
+  select_protocols "$stage/config.old" || return 0
+  for flag in "${flags[@]}"; do added+=("${!flag}"); done
+  add_ss="$ENABLE_SS"
+
+  prompt_protocol_roles
+  select_ss_method
+  select_ss_ip_mode
+  # select_ss_* set defaults even when skipped; only newly selected keys are persisted.
+  if $ENABLE_SS; then fields+=(ENABLE_SS PORT_SS SS_METHOD PSK_SS SS_IP_MODE SS_ROLE SS_DIALER_PROXY_ENABLED SS_DIALER_PROXY); fi
+  if $ENABLE_HY2; then fields+=(ENABLE_HY2 PORT_HY2 PSK_HY2 HY2_BBR_PROFILE HY2_OBFS HY2_OBFS_PASSWORD); fi
+  if $ENABLE_TUIC; then fields+=(ENABLE_TUIC PORT_TUIC UUID_TUIC PSK_TUIC); fi
+  if $ENABLE_REALITY; then fields+=(ENABLE_REALITY PORT_REALITY UUID_REALITY VLESS_ROLE); fi
+  if $ENABLE_ANYTLS; then fields+=(ENABLE_ANYTLS PORT_ANYTLS ANYTLS_USER ANYTLS_PSK); fi
+
+  if $ENABLE_HY2 || $ENABLE_TUIC; then
+    if jq -e 'any(.inbounds[]; (.type == "hysteria2" or .type == "tuic") and .tls.enabled == true)' "$stage/config.old" >/dev/null; then
+      [ -n "${QUIC_TLS_SERVER_NAME:-}" ] || die "现有 QUIC 证书缺少安装状态中的 SNI。"
+      info "复用当前 Hysteria2 / TUIC 的 TLS 证书。"
+      select_hy2_options
+    else
+      select_quic_tls
+      mkdir -p "$CERT_DIR"
+      cert_created="$(mktemp -d "$CERT_DIR/quic.XXXXXX")"
+      CERT_DIR="$cert_created"
+      generate_cert
+      fields+=(QUIC_TLS_MODE QUIC_TLS_SERVER_NAME QUIC_TLS_INSECURE)
+    fi
+  fi
+
+  if $ENABLE_REALITY || $ENABLE_ANYTLS; then
+    if jq -e 'any(.inbounds[]; (.type == "vless" or .type == "anytls") and .tls.reality.enabled == true)' "$stage/config.old" >/dev/null; then
+      [ -n "${REALITY_SNI:-}" ] && [ -n "${REALITY_PUBLIC:-}" ] && [ -n "${REALITY_SID:-}" ] || die "现有 Reality 入站缺少客户端连接所需的安装状态。"
+      info "复用当前 Reality 目标和密钥。"
+    else
+      select_reality_client_profile
+      select_reality_sni
+      generate_reality_keys
+      new_reality=true
+    fi
+  fi
+
+  configure_values
+  for i in "${!added[@]}"; do
+    ${added[i]} || continue
+    flag="${ports[i]}"; port="${!flag}"
+    if port_in_use "$port"; then die "端口 $port 已被占用。"; fi
+    added_schemes+=("${schemes[i]}")
+  done
+  build_config "$stage/new.json"
+  merge_new_inbounds "$stage/config.old" "$stage/new.json" >"$stage/config.new" || die "无法合并新入站。"
+  sing-box check -c "$stage/config.new" || die "合并配置校验失败。"
+  save_state "$stage/state.generated"
+  if $new_reality; then
+    while IFS='=' read -r flag _; do
+      if [[ "$flag" == REALITY_* ]]; then fields+=("$flag"); fi
+    done <"$stage/state.generated"
+  fi
+  # Update only fields owned by the newly added protocols, keeping other state verbatim.
+  awk -v keys="${fields[*]}" '
+    BEGIN { n=split(keys,a," "); for (i=1;i<=n;i++) selected[a[i]]=1 }
+    { key=$0; sub(/=.*/,"",key) }
+    FNR==NR { if (!(key in selected)) print; next }
+    key in selected
+  ' "$stage/state.old" "$stage/state.generated" >"$stage/state.new"
+
+  host="$(get_connection_host)" || die "无法获取节点连接地址。"
+  stage_append_exports "$stage" "$add_ss" "$host"
+  # Existing exports can contain custom labels or an older advertised host.
+  printf '%s\n' "${added_schemes[@]}" >"$stage/schemes"
+  if [ -s "$URI_PATH" ]; then
+    awk 'FNR==NR { selected[$0]=1; next } { split($0,a,"://"); if (!(a[1] in selected)) print }' "$stage/schemes" "$URI_PATH" >"$stage/uris.new"
+    awk 'FNR==NR { selected[$0]=1; next } { split($0,a,"://"); if (a[1] in selected) print }' "$stage/schemes" "$stage/uris.txt" >>"$stage/uris.new"
+  else
+    mv "$stage/uris.txt" "$stage/uris.new"
+  fi
+  for f in vless ss hysteria2 tuic; do
+    scheme="$f"; [ "$f" != hysteria2 ] || scheme=hy2
+    if ! grep -Fxq "$scheme" "$stage/schemes" && [ -s "$MIHOMO_DIR/$f.yaml" ]; then
+      cp "$MIHOMO_DIR/$f.yaml" "$stage/mihomo/$f.yaml"
+    fi
+  done
+  assemble_mihomo_yaml "$stage/mihomo"
+
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  stamp="$(date +%Y%m%d_%H%M%S).${stage##*.}"
+  cp -p "$stage/config.old" "$BACKUP_DIR/config.$stamp.json"
+  cp -p "$stage/state.old" "$BACKUP_DIR/install-state.$stamp.env"
+  mkdir -p "$MIHOMO_DIR"
+  destinations=("$CONFIG_PATH" "$STATE_PATH" "$URI_PATH")
+  staged=("$stage/config.new" "$stage/state.new" "$stage/uris.new")
+  for f in "$stage/mihomo/"*.yaml; do destinations+=("$MIHOMO_DIR/${f##*/}"); staged+=("$f"); done
+  if $add_ss; then destinations+=("$RELAY_PATH"); staged+=("$stage/relay.sh"); fi
+  for i in "${!destinations[@]}"; do
+    f="${destinations[i]}"
+    if [ -e "$f" ]; then cp -p "$f" "$stage/old.$i"; fi
+  done
+  cmp -s "$CONFIG_PATH" "$stage/config.old" && cmp -s "$STATE_PATH" "$stage/state.old" || die "现有配置或状态已被其他操作修改，请重试。"
+  if append_service active; then was_active=true; fi
+  chmod 600 "$stage/config.new" "$stage/state.new"
+  for i in "${!destinations[@]}"; do
+    applied+=("$i")
+    mv -f "${staged[i]}" "${destinations[i]}"
+  done
+  if $was_active; then
+    restarted=true
+    append_service restart || die "新配置启动失败，正在恢复旧配置。"
+    sleep 1
+    append_service active || die "新配置启动后服务退出，正在恢复旧配置。"
+  fi
+  committed=true
+  install_sb_panel || warn "协议已追加，但更新 sb 面板失败。"
+  if $new_reality; then
+    # shellcheck source=/dev/null
+    source "$STATE_PATH"
+    setup_reality_health_schedule || warn "协议已追加，但配置 Reality 定时健康检查失败。"
+  fi
+  ok "已追加协议：${added_schemes[*]}。现有入站已保留；备份：$BACKUP_DIR/config.$stamp.json"
+  awk 'FNR==NR { selected[$0]=1; next } { split($0,a,"://"); if (a[1] in selected) print }' "$stage/schemes" "$URI_PATH"
+)
 
 change_reality_target_mode(){
   check_root; acquire_lock; detect_os; install_deps
@@ -3240,7 +3502,12 @@ show_summary(){
 }
 
 main(){
-  if [ "${1:-}" = "--change-reality-target" ]; then change_reality_target_mode; fi
+  case "${1:-}" in
+    --add-protocols) shift; add_protocols_mode "$@"; return;;
+    --change-reality-target) change_reality_target_mode;;
+    '') ;;
+    *) die "不支持的参数：$1";;
+  esac
   check_root; acquire_lock; detect_os; detect_low_resource_mode
   [ "$OS" = alpine ] && cleanup_stale_singbox_packages
   info "系统：$OS (${OS_ID:-unknown})"

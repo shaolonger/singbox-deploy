@@ -60,6 +60,7 @@ for mode in bootstrap main; do
       case "$fixture" in healthy|unknown-inodes|zero-inode-total) cat "$tmp/output" >&2; fail "$mode rejected $fixture" ;; esac
       [ ! -e "$STORAGE_TEST_LOG" ] || fail "$mode ran apk before rejecting $fixture"
       grep -Eq '空间预检失败|无法检查' "$tmp/output" || fail "$mode failed without a storage diagnostic"
+      if grep -Eq '执行失败|storage_required_kb=' "$tmp/output"; then fail "$mode dumped shell code for an expected storage rejection"; fi
     fi
   done
 done

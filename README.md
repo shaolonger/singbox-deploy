@@ -99,6 +99,7 @@ sb
 - 编辑配置文件（失败自动回滚）
 - 校验配置
 - IPv4 / IPv6 网络检测
+- 追加一个或多个未启用的协议
 - 重置各协议端口
 - 随时切换 SS 出口 IP 模式
 - 启动 / 停止 Sing-box
@@ -108,6 +109,14 @@ sb
 - 更新 Sing-box
 - 生成“VLESS Reality 线路机 → 本机 SS”部署脚本
 - 卸载 Sing-box
+
+### 追加协议
+
+运行 `sb`，选择 **31) 追加未启用的协议**，也可以直接运行 `sb add-protocols`。菜单中只显示当前未启用的协议，可一次选择多个，协议编号与安装时相同。
+
+追加时保留已有入站、端口、凭据以及客户端链接。Hysteria2 和 TUIC 复用已有的 QUIC 证书，VLESS Reality 和 AnyTLS Reality 复用已有的 Reality 目标与密钥。当前运行中的服务会短暂重启。新配置校验或服务启动失败时会回滚。新增协议会生成分享链接和受支持的 Mihomo YAML；AnyTLS Reality 仅生成分享链接。
+
+已安装的旧版面板如果没有这个菜单，在支持此功能的版本发布后，可给下方的一键部署命令末尾追加 `--add-protocols`。也可以从本地运行 `bash install-singbox-yyds.sh --add-protocols`。追加成功后会更新 `sb` 面板。
 
 ### 修改 SS 出口模式
 
